@@ -741,7 +741,7 @@ uint16_t microsdexp_adc_pin(struct microsdexp_dev *dev, uint8_t pin)
 		return 0xFFFF;
 	}
 	uint16_t value = 0xFFFF;
-	if (read_bytes(dev, cmd, dev->scratch, 3) &&
+	if (read_bytes(dev, cmd, dev->scratch, 2) &&
 	    !(dev->scratch[0] == 0xFF && dev->scratch[1] == 0xFF)) {
 		value = (uint16_t)dev->scratch[0] | ((uint16_t)dev->scratch[1] << 8);
 		set_error(dev, MICROSDEXP_OK);
@@ -922,6 +922,10 @@ static size_t m_write(struct microsdexp_dev *d, const uint8_t *buf, size_t len)
 	}
 	if (d->async_pending || buf == NULL || !d->file_open) {
 		set_error(d, MICROSDEXP_NO_FILE);
+		return 0;
+	}
+	if (d->read_started) {
+		set_error(d, MICROSDEXP_INVALID);
 		return 0;
 	}
 	size_t off = 0;
@@ -2108,6 +2112,11 @@ size_t microsdexp_write_now(struct microsdexp_dev *d, const uint8_t *buf, size_t
 	size_t written = 0;
 	if (buf == NULL || len == 0 || !d->file_open || d->async_pending) {
 		set_error(d, MICROSDEXP_NO_FILE);
+		UNLOCK(d);
+		return 0;
+	}
+	if (d->read_started) {
+		set_error(d, MICROSDEXP_INVALID);
 		UNLOCK(d);
 		return 0;
 	}
