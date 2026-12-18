@@ -21,6 +21,8 @@ The same command protocol is used by the
 [ESP-IDF](https://github.com/syntax1269/I2C_microSD_Expansion_ESP-IDF) ports, so
 behaviour and examples carry across.
 
+**Where to buy:** the assembled [I²C microSD Expansion Module](https://www.tindie.com/products/uniquediscoveries/i2c-microsd-expansion-module/) is available from Unique Discoveries on Tindie.
+
 ---
 
 ## Why use this module?
@@ -285,7 +287,7 @@ if (microsdexp_capabilities(&sd, &caps)) {
 	LOG_INF("pin scheme %u, %u pins", caps.pin_name_scheme,
 		caps.expansion_pin_count);
 }
-if (microsdexp_supports(&sd, MICROSDEXP_CAPB_EXFAT)) {
+if (microsdexp_supports_b(&sd, 1UL << 8)) {
 	LOG_INF("exFAT cards supported");
 }
 ```
@@ -414,13 +416,16 @@ struct microsdexp_op op;
 
 microsdexp_begin_open_write(&sd, "/async.txt", &op);
 while (microsdexp_poll_op(&sd, &op) == MICROSDEXP_ASYNC_BUSY) {
-	k_msleep(5);   /* one STATUS read per poll */
+	k_msleep(5);   /* STATUS read while busy; latched once complete */
 }
 ```
 
-`microsdexp_write_now()` and `microsdexp_read_now()` move only the bytes that
-fit right now — zero means "try again later", not failure. Only one async
-operation may be pending at a time.
+A finished token is latched: polling it again returns the same result without a
+STATUS read, so a later operation's frame cannot answer an earlier token. A
+failed STATUS read returns `MICROSDEXP_ASYNC_IOERR` and leaves the operation
+pending. `microsdexp_write_now()` and `microsdexp_read_now()` move only the
+bytes that fit right now — zero means "try again later", not failure. Only one
+async operation may be pending at a time.
 
 ---
 
@@ -478,6 +483,7 @@ exception: it uses its own long, unscaled budget.
 | `quickstart` | Probe, banner, write/append/read, size and diagnostics — start here |
 | `basic` | STATUS frame, capabilities and a full diagnostics report |
 | `files` | One-shot and streaming I/O, size query, directory listing |
+| `position` | Seek, tell, resume-open, 64-bit size and the storage-mode check |
 | `async` | Submit/poll open, write, close and read |
 | `capabilities` | Capability frame, feature bits, card info, pin modes, temperature |
 | `clock` | Set and read the module RTC, read the measured clock |

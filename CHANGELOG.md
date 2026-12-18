@@ -4,6 +4,59 @@ All notable changes to this library are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/).
 
+## v1.0.10
+
+- **Bitmap-B vocabulary and constants aligned to the protocol reference.**
+  Add `MICROSDEXP_CAPB_BLOCK_MODE_PERSIST` (B4) and
+  `MICROSDEXP_CAPB_BLOCK_ERASE_IOCTL` (B5) shifted `supports()` masks.
+  Documentation and samples now use wire bit numbers (`bit 8` for exFAT,
+  `bit 10` for NEO_LOOP) and show `microsdexp_supports_b()` with wire masks;
+  the `MICROSDEXP_CAPB_*` macros remain the legacy `1 << (16 + N)` masks for
+  `microsdexp_supports()`.
+
+## v1.0.9
+
+- **A finished async token is latched.** `microsdexp_poll_op()` stores the
+  completion result on the `struct microsdexp_op` token and returns it on later
+  polls without reading a STATUS frame, so a later operation's frame cannot
+  answer an earlier token. A failed STATUS read still leaves the operation
+  pending. `microsdexp_poll_op()` takes a non-const token pointer because the
+  library writes the latch.
+
+## v1.0.8
+
+- **Wrong-mode guard for file-tier calls.** When the cached capability frame
+  reports raw block mode (`caps.current_storage_mode != 0`), every file,
+  directory, query, format and positioning call fails locally with
+  `MICROSDEXP_WRONG_MODE` before any bus traffic: opens, one-shot helpers,
+  `exists()`, `is_directory()`, `file_size()`, `file_size64()`, `list_dir()`,
+  `format()`, `seek()`, `tell()`, `position()`, `mkdir()`, `rmdir()`,
+  `remove()` and the async `begin_open_*()` / `begin_format()` /
+  `begin_query()` calls. There is no raw-sector API in this port; a module
+  without a capability frame keeps the old behaviour.
+- **`samples/position`** teaching sample: `open_read_write()`, `seek()`,
+  `tell()`, `position()`, `file_size64()` and the storage-mode check, with
+  overlays for the ESP32 DevKitC.
+
+## v1.0.7
+
+- **SEEK / TELL / OPEN_RDWR / FILE_SIZE64 (firmware v19.12+).**
+  `microsdexp_open_read_write()` opens a read/write handle without truncating
+  (creating a missing file) and resumes the saved cursor when it reopens the
+  same path. `microsdexp_seek()` moves the cursor from the start of the file
+  with 64-bit offsets, `microsdexp_tell()` reads the 8-byte cursor from the
+  module and `microsdexp_position()` returns a cached cursor that refreshes
+  with `TELL` after a 5 s idle gap. `microsdexp_file_size64()` returns the
+  full 64-bit size; `microsdexp_file_size()` (0x05) stays as a deprecated
+  32-bit query. The new calls fail locally with `MICROSDEXP_UNSUPPORTED` when
+  the cached capability frame does not advertise bitmap A bit 2 (`SEEK`) or
+  bit 3 (`TELL`). In raw storage mode the module NACKs the new commands like
+  the other file commands.
+- **Lazy read priming.** `microsdexp_open_read()` and `begin_open_read()` /
+  `poll_op()` no longer send `READ` at open time; the first `microsdexp_read()`
+  or `microsdexp_read_now()` primes the stream. This lets `open_read()` ->
+  `seek()` -> `read()` work and keeps read-only handles refusing writes.
+
 ## v1.0.6
 
 - `FORMAT` accepts mode `2` to force exFAT in both `microsdexp_format()` and

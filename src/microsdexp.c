@@ -65,10 +65,26 @@ static uint8_t normalize_err(int err)
 	return MICROSDEXP_CARD_ERR;
 }
 
+// Module STATUS.error value -> normalized driver error.
+static uint8_t op_error_to_local(int op_err)
+{
+	switch (op_err) {
+	case 0: return MICROSDEXP_OK;
+	case 1: return MICROSDEXP_NO_FILE;
+	case 2: return MICROSDEXP_OPEN_FAIL;
+	case 3: return MICROSDEXP_CARD_ERR;
+	case 4: return MICROSDEXP_QUEUE_FULL;
+	case 5: return MICROSDEXP_INVALID;
+	case 6: return MICROSDEXP_OVERFLOW;
+	default: return MICROSDEXP_CARD_ERR;
+	}
+}
+
 static bool is_card_command(uint8_t cmd)
 {
 	return (cmd >= CMD_WRITE_FILE && cmd <= CMD_REMOVE_FILE) ||
 	       (cmd >= CMD_OPEN_WRITE && cmd <= CMD_OPEN_READ) ||
+	       (cmd >= CMD_SEEK && cmd <= CMD_FILE_SIZE64) ||
 	       cmd == CMD_FORMAT || cmd == CMD_CARD_INFO;
 }
 
@@ -489,8 +505,23 @@ static int legacy_op(struct microsdexp_dev *d, uint8_t cmd, const char *path,
 	return err;
 }
 
+// False when the cached capability frame reports raw block mode (byte 21 != 0).
+// File-tier calls then fail with WRONG_MODE before any bus traffic; builds
+// without a capability frame keep their old behaviour.
+static bool file_mode_allowed(struct microsdexp_dev *d)
+{
+	if (d->caps_ok && d->caps.current_storage_mode != 0) {
+		set_error(d, MICROSDEXP_WRONG_MODE);
+		return false;
+	}
+	return true;
+}
+
 static bool housekeeping_allowed(struct microsdexp_dev *d)
 {
+	if (!file_mode_allowed(d)) {
+		return false;
+	}
 	if (d->file_open || d->async_pending) {
 		set_error(d, MICROSDEXP_INVALID);
 		return false;
@@ -927,12 +958,17 @@ bool microsdexp_wait_for_committed(struct microsdexp_dev *dev, uint32_t target,
 // ---- Synchronous file core ------------------------------------------------
 
 static bool open_with_cmd(struct microsdexp_dev *d, uint8_t cmd, const char *path,
-			  bool read_mode)
+			  bool read_only)
 {
+	if (!file_mode_allowed(d)) {
+		return false;
+	}
 	if (!valid_path(d, path)) {
 		return false;
 	}
 	d->append_mode = false;
+	d->read_only = false;
+	d->read_write = false;
 	for (int attempt = 0; attempt < 6; attempt++) {
 		(void)barrier_close_flush(d);
 		uint8_t db = 0;
@@ -958,27 +994,32 @@ static bool open_with_cmd(struct microsdexp_dev *d, uint8_t cmd, const char *pat
 		}
 		int op_err = wait_op_complete(d, db, MICROSDEXP_OP_TIMEOUT_MS, true);
 		if (op_err == 0) {
-			if (read_mode) {
-				uint8_t rcmd = CMD_READ;
-				int rerr = i2c_write_dt(&d->bus, &rcmd, 1);
-				if (rerr != 0) {
-					set_error(d, MICROSDEXP_NO_FILE);
-				}
-				d->read_started = true;
-			}
+			/* The stream primes on the first read (lazy prime), so a seek
+			 * can be issued between open and read. OPEN_WRITE and OPEN_READ
+			 * reset the module cursor to 0; OPEN_RDWR may restore the saved
+			 * same-path cursor, so its cache starts invalid.
+			 */
 			struct microsdexp_status st;
 			if (m_status(d, &st)) {
 				d->base_written = st.result;
 			}
 			d->written = 0;
 			d->file_open = true;
+			d->read_started = false;
+			d->read_only = read_only;
+			d->read_write = (cmd == CMD_OPEN_RDWR);
+			d->cursor_valid = (cmd != CMD_OPEN_RDWR);
+			d->cursor = 0;
+			d->cursor_ms = k_uptime_get_32();
 			set_error(d, MICROSDEXP_OK);
 			return true;
 		}
-		set_error(d, op_err == -1 ? MICROSDEXP_TIMEOUT : MICROSDEXP_OPEN_FAIL);
+		set_error(d, op_err == -1 ? MICROSDEXP_TIMEOUT : op_error_to_local(op_err));
 		k_msleep(200);
 	}
 	d->file_open = false;
+	d->read_only = false;
+	d->read_write = false;
 	return false;
 }
 
@@ -992,8 +1033,27 @@ static bool m_open_read(struct microsdexp_dev *d, const char *path)
 	return open_with_cmd(d, CMD_OPEN_READ, path, true);
 }
 
+static bool m_open_read_write(struct microsdexp_dev *d, const char *path)
+{
+	if (!file_mode_allowed(d)) {
+		return false;
+	}
+	if (d->async_pending || !valid_path(d, path)) {
+		set_error(d, MICROSDEXP_INVALID);
+		return false;
+	}
+	if (d->caps_ok && !(d->caps.features_a & MICROSDEXP_CAP_SEEK)) {
+		set_error(d, MICROSDEXP_UNSUPPORTED);
+		return false;
+	}
+	return open_with_cmd(d, CMD_OPEN_RDWR, path, false);
+}
+
 static bool m_open_append(struct microsdexp_dev *d, const char *path)
 {
+	if (!file_mode_allowed(d)) {
+		return false;
+	}
 	if (d->async_pending || !valid_path(d, path)) {
 		return false;
 	}
@@ -1006,6 +1066,9 @@ static bool m_open_append(struct microsdexp_dev *d, const char *path)
 	d->append_mode = true;
 	d->file_open = true;
 	d->read_started = false;
+	d->read_only = false;
+	d->read_write = false;
+	d->cursor_valid = false;
 	d->written = 0;
 	set_error(d, MICROSDEXP_OK);
 	return true;
@@ -1066,7 +1129,7 @@ static size_t m_write(struct microsdexp_dev *d, const uint8_t *buf, size_t len)
 		set_error(d, MICROSDEXP_NO_FILE);
 		return 0;
 	}
-	if (d->read_started) {
+	if (d->read_only || d->read_started) {
 		set_error(d, MICROSDEXP_INVALID);
 		return 0;
 	}
@@ -1078,11 +1141,19 @@ static size_t m_write(struct microsdexp_dev *d, const uint8_t *buf, size_t len)
 					 : push_write_block(d, buf + off, chunk);
 		if (!ok) {
 			d->written += (uint32_t)off;
+			if (d->cursor_valid) {
+				d->cursor += off;
+				d->cursor_ms = k_uptime_get_32();
+			}
 			return off;
 		}
 		off += chunk;
 	}
 	d->written += (uint32_t)off;
+	if (d->cursor_valid) {
+		d->cursor += off;
+		d->cursor_ms = k_uptime_get_32();
+	}
 	set_error(d, MICROSDEXP_OK);
 	return off;
 }
@@ -1097,10 +1168,30 @@ static size_t m_read(struct microsdexp_dev *d, uint8_t *buf, size_t len)
 		set_error(d, MICROSDEXP_NO_FILE);
 		return 0;
 	}
-	if (buf == NULL || d->append_mode) {
+	if (buf == NULL || d->append_mode || (!d->read_only && !d->read_write)) {
 		set_error(d, MICROSDEXP_INVALID);
 		return 0;
 	}
+	if (!d->read_started) {
+		/* Lazy prime: send the first READ now so open_read()/
+		 * open_read_write() can be followed by seek().
+		 */
+		uint8_t rcmd = CMD_READ;
+		d->last_active_ms = k_uptime_get_32();
+		int rerr = i2c_write_dt(&d->bus, &rcmd, 1);
+		if (rerr != 0) {
+			uint8_t flush = CMD_CLOSE_FLUSH;
+			(void)i2c_write_dt(&d->bus, &flush, 1);
+			d->file_open = false;
+			d->read_started = false;
+			d->read_only = false;
+			d->read_write = false;
+			set_error(d, MICROSDEXP_NO_FILE);
+			return 0;
+		}
+		d->read_started = true;
+	}
+	d->cursor_valid = false; /* read prefetch moves the module cursor */
 	size_t got = 0;
 	uint32_t start = k_uptime_get_32();
 	uint32_t limit = scale_timeout(d, MICROSDEXP_COMMIT_TIMEOUT_MS);
@@ -1154,7 +1245,10 @@ static bool m_sync(struct microsdexp_dev *d)
 		set_error(d, MICROSDEXP_INVALID);
 		return false;
 	}
-	if (!d->file_open || d->append_mode || d->read_started) {
+	if (!d->file_open || d->append_mode || d->read_only) {
+		return true;
+	}
+	if (d->read_started && d->written == 0) {
 		return true;
 	}
 	uint32_t target = d->base_written + d->written;
@@ -1176,6 +1270,8 @@ static bool m_close(struct microsdexp_dev *d)
 		d->file_open = false;
 		d->append_mode = false;
 		d->read_started = false;
+		d->read_only = false;
+		d->read_write = false;
 		set_error(d, MICROSDEXP_OK);
 		return true;
 	}
@@ -1184,17 +1280,23 @@ static bool m_close(struct microsdexp_dev *d)
 	if (!read_op_done(d, &db)) {
 		d->file_open = false;
 		d->read_started = false;
+		d->read_only = false;
+		d->read_write = false;
 		return false;
 	}
 	if (send_cmd(d, CMD_CLOSE_FLUSH, NULL, 0) != 0) {
 		set_error(d, MICROSDEXP_CARD_ERR);
 		d->file_open = false;
 		d->read_started = false;
+		d->read_only = false;
+		d->read_write = false;
 		return false;
 	}
 	int cw = wait_op_complete(d, db, MICROSDEXP_OP_TIMEOUT_MS, true);
 	d->file_open = false;
 	d->read_started = false;
+	d->read_only = false;
+	d->read_write = false;
 	if (cw != 0) {
 		set_error(d, cw == -1 ? MICROSDEXP_TIMEOUT : MICROSDEXP_CARD_ERR);
 		return false;
@@ -1291,6 +1393,132 @@ bool microsdexp_close(struct microsdexp_dev *d)
 	bool ok = m_close(d);
 	UNLOCK(d);
 	return ok;
+}
+
+bool microsdexp_open_read_write(struct microsdexp_dev *d, const char *path)
+{
+	LOCK(d);
+	bool ok = m_open_read_write(d, path);
+	UNLOCK(d);
+	return ok;
+}
+
+bool microsdexp_seek(struct microsdexp_dev *d, uint64_t offset, uint8_t origin)
+{
+	LOCK(d);
+	bool ok = false;
+	if (!file_mode_allowed(d)) {
+		UNLOCK(d);
+		return false;
+	}
+	if (d->async_pending || origin != MICROSDEXP_SEEK_ORIGIN_START) {
+		set_error(d, MICROSDEXP_INVALID);
+		UNLOCK(d);
+		return false;
+	}
+	if (!d->file_open) {
+		set_error(d, MICROSDEXP_NO_FILE);
+		UNLOCK(d);
+		return false;
+	}
+	if (d->append_mode) {
+		set_error(d, MICROSDEXP_INVALID);
+		UNLOCK(d);
+		return false;
+	}
+	if (d->caps_ok && !(d->caps.features_a & MICROSDEXP_CAP_SEEK)) {
+		set_error(d, MICROSDEXP_UNSUPPORTED);
+		UNLOCK(d);
+		return false;
+	}
+	uint8_t db = 0;
+	if (!read_op_done(d, &db)) {
+		UNLOCK(d);
+		return false;
+	}
+	uint8_t payload[9];
+	for (int i = 0; i < 8; i++) {
+		payload[i] = (uint8_t)(offset >> (8 * i));
+	}
+	payload[8] = origin;
+	if (send_cmd(d, CMD_SEEK, payload, sizeof(payload)) != 0) {
+		UNLOCK(d);
+		return false;
+	}
+	int op_err = wait_op_complete(d, db, MICROSDEXP_OP_TIMEOUT_MS, true);
+	if (op_err == 0) {
+		d->read_started = false;
+		d->cursor_valid = true;
+		d->cursor = offset;
+		d->cursor_ms = k_uptime_get_32();
+		set_error(d, MICROSDEXP_OK);
+		ok = true;
+	} else if (op_err > 0) {
+		set_error(d, op_error_to_local(op_err));
+	}
+	UNLOCK(d);
+	return ok;
+}
+
+static bool tell_locked(struct microsdexp_dev *d, uint64_t *cursor)
+{
+	if (cursor == NULL) {
+		set_error(d, MICROSDEXP_INVALID);
+		return false;
+	}
+	if (!file_mode_allowed(d)) {
+		return false;
+	}
+	if (d->caps_ok && !(d->caps.features_a & MICROSDEXP_CAP_TELL)) {
+		set_error(d, MICROSDEXP_UNSUPPORTED);
+		return false;
+	}
+	uint8_t raw[8];
+	if (!read_bytes(d, CMD_TELL, raw, sizeof(raw))) {
+		return false;
+	}
+	uint64_t v = 0;
+	for (int i = 0; i < 8; i++) {
+		v |= (uint64_t)raw[i] << (8 * i);
+	}
+	*cursor = v;
+	d->cursor = v;
+	d->cursor_valid = true;
+	d->cursor_ms = k_uptime_get_32();
+	set_error(d, MICROSDEXP_OK);
+	return true;
+}
+
+bool microsdexp_tell(struct microsdexp_dev *d, uint64_t *cursor)
+{
+	LOCK(d);
+	bool ok = tell_locked(d, cursor);
+	UNLOCK(d);
+	return ok;
+}
+
+uint64_t microsdexp_position(struct microsdexp_dev *d)
+{
+	LOCK(d);
+	uint64_t pos = 0;
+	if (!file_mode_allowed(d)) {
+		UNLOCK(d);
+		return 0;
+	}
+	if (d->cursor_valid &&
+	    (k_uptime_get_32() - d->cursor_ms) <= 5000UL) {
+		pos = d->cursor;
+		UNLOCK(d);
+		return pos;
+	}
+	uint64_t v = 0;
+	if (tell_locked(d, &v)) {
+		pos = v;
+	} else if (d->cursor_valid) {
+		pos = d->cursor;
+	}
+	UNLOCK(d);
+	return pos;
 }
 
 bool microsdexp_write_text(struct microsdexp_dev *d, const char *path, const char *text)
@@ -1449,6 +1677,10 @@ bool microsdexp_exists(struct microsdexp_dev *d, const char *path, bool *out)
 	if (out != NULL) {
 		*out = false;
 	}
+	if (!file_mode_allowed(d)) {
+		UNLOCK(d);
+		return false;
+	}
 	uint32_t res = 0;
 	bool ok = legacy_op(d, CMD_FILE_EXISTS, path, &res) == 0;
 	if (ok && out != NULL) {
@@ -1463,6 +1695,10 @@ bool microsdexp_is_directory(struct microsdexp_dev *d, const char *path, bool *o
 	LOCK(d);
 	if (out != NULL) {
 		*out = false;
+	}
+	if (!file_mode_allowed(d)) {
+		UNLOCK(d);
+		return false;
 	}
 	uint32_t res = 0;
 	bool ok = legacy_op(d, CMD_IS_DIRECTORY, path, &res) == 0;
@@ -1479,6 +1715,10 @@ bool microsdexp_file_size(struct microsdexp_dev *d, const char *path, uint32_t *
 	if (out != NULL) {
 		*out = 0;
 	}
+	if (!file_mode_allowed(d)) {
+		UNLOCK(d);
+		return false;
+	}
 	uint32_t res = 0;
 	bool ok = legacy_op(d, CMD_FILE_SIZE, path, &res) == 0;
 	if (ok && out != NULL) {
@@ -1488,11 +1728,80 @@ bool microsdexp_file_size(struct microsdexp_dev *d, const char *path, uint32_t *
 	return ok;
 }
 
+bool microsdexp_file_size64(struct microsdexp_dev *d, const char *path, uint64_t *out)
+{
+	LOCK(d);
+	if (out != NULL) {
+		*out = 0;
+	}
+	if (!file_mode_allowed(d)) {
+		UNLOCK(d);
+		return false;
+	}
+	if (!valid_path(d, path)) {
+		UNLOCK(d);
+		return false;
+	}
+	if (d->caps_ok && !(d->caps.features_a & MICROSDEXP_CAP_SEEK)) {
+		set_error(d, MICROSDEXP_UNSUPPORTED);
+		UNLOCK(d);
+		return false;
+	}
+	uint8_t db = 0;
+	if (!read_op_done(d, &db)) {
+		UNLOCK(d);
+		return false;
+	}
+	uint8_t *s = d->scratch;
+	s[0] = CMD_FILE_SIZE64;
+	size_t i = 0;
+	while (path[i] != '\0' && i + 1 < (size_t)MICROSDEXP_PATH_MAX &&
+	       i + 2 < sizeof(d->scratch)) {
+		s[1 + i] = (uint8_t)path[i];
+		i++;
+	}
+	s[1 + i] = 0;
+	d->last_active_ms = k_uptime_get_32();
+	int err = i2c_write_dt(&d->bus, s, i + 2);
+	set_error(d, normalize_err(err));
+	if (err != 0) {
+		UNLOCK(d);
+		return false;
+	}
+	int op_err = wait_op_complete(d, db, MICROSDEXP_OP_TIMEOUT_MS, true);
+	if (op_err != 0) {
+		if (op_err > 0) {
+			set_error(d, op_error_to_local(op_err));
+		}
+		UNLOCK(d);
+		return false;
+	}
+	uint8_t raw[8];
+	if (!read_bytes(d, CMD_FILE_SIZE64, raw, sizeof(raw))) {
+		UNLOCK(d);
+		return false;
+	}
+	uint64_t v = 0;
+	for (int j = 0; j < 8; j++) {
+		v |= (uint64_t)raw[j] << (8 * j);
+	}
+	if (out != NULL) {
+		*out = v;
+	}
+	set_error(d, MICROSDEXP_OK);
+	UNLOCK(d);
+	return true;
+}
+
 uint8_t microsdexp_list_dir(struct microsdexp_dev *d, const char *path,
 			    struct microsdexp_dir_entry *out, uint8_t out_cap)
 {
 	LOCK(d);
 	uint8_t count = 0;
+	if (!file_mode_allowed(d)) {
+		UNLOCK(d);
+		return 0;
+	}
 	if (!valid_path(d, path) || out == NULL || out_cap == 0) {
 		UNLOCK(d);
 		return 0;
@@ -1871,6 +2180,11 @@ void microsdexp_reboot(struct microsdexp_dev *d)
 	d->async_pending = false;
 	d->file_open = false;
 	d->read_started = false;
+	d->read_only = false;
+	d->read_write = false;
+	d->cursor_valid = false;
+	d->cursor = 0;
+	d->cursor_ms = 0;
 	d->append_mode = false;
 	d->written = 0;
 	d->base_written = 0;
@@ -1887,6 +2201,10 @@ bool microsdexp_format(struct microsdexp_dev *d, uint8_t mode)
 {
 	LOCK(d);
 	bool ok = false;
+	if (!file_mode_allowed(d)) {
+		UNLOCK(d);
+		return false;
+	}
 	if (d->async_pending || mode > 2) {
 		set_error(d, MICROSDEXP_INVALID);
 		UNLOCK(d);
@@ -1902,6 +2220,13 @@ bool microsdexp_format(struct microsdexp_dev *d, uint8_t mode)
 	if (err != 0) {
 		set_error(d, err == -1 ? MICROSDEXP_TIMEOUT : MICROSDEXP_CARD_ERR);
 	} else {
+		d->file_open = false;
+		d->append_mode = false;
+		d->read_started = false;
+		d->read_only = false;
+		d->read_write = false;
+		d->cursor_valid = false;
+		d->cursor = 0;
 		set_error(d, MICROSDEXP_OK);
 		ok = true;
 	}
@@ -2050,6 +2375,9 @@ void microsdexp_diagnostics(struct microsdexp_dev *d, char *buf, size_t len)
 static bool submit_open_cmd(struct microsdexp_dev *d, uint8_t cmd, const char *path,
 			    struct microsdexp_op *op, uint8_t kind)
 {
+	if (!file_mode_allowed(d)) {
+		return false;
+	}
 	if (op == NULL || !valid_path(d, path) || d->async_pending) {
 		return false;
 	}
@@ -2073,10 +2401,16 @@ static bool submit_open_cmd(struct microsdexp_dev *d, uint8_t cmd, const char *p
 	}
 	op->done_before = db;
 	op->kind = kind;
-	op->reserved[0] = op->reserved[1] = 0;
+	op->complete = 0;
+	op->result = MICROSDEXP_ASYNC_OK;
 	d->async_pending = true;
 	d->append_mode = false;
 	d->read_started = false;
+	d->read_only = (kind == MICROSDEXP_OP_OPEN_READ);
+	d->read_write = false;
+	d->cursor = 0;
+	d->cursor_valid = (kind == MICROSDEXP_OP_OPEN_READ || kind == MICROSDEXP_OP_OPEN_WRITE);
+	d->cursor_ms = k_uptime_get_32();
 	d->written = 0;
 	d->file_open = (kind == MICROSDEXP_OP_OPEN_WRITE || kind == MICROSDEXP_OP_OPEN_READ);
 	return true;
@@ -2112,6 +2446,8 @@ bool microsdexp_begin_close(struct microsdexp_dev *d, struct microsdexp_op *op)
 		d->file_open = false;
 		d->append_mode = false;
 		d->read_started = false;
+		d->read_only = false;
+		d->read_write = false;
 		set_error(d, MICROSDEXP_OK);
 		UNLOCK(d);
 		return false;
@@ -2127,7 +2463,8 @@ bool microsdexp_begin_close(struct microsdexp_dev *d, struct microsdexp_op *op)
 	}
 	op->done_before = db;
 	op->kind = MICROSDEXP_OP_CLOSE;
-	op->reserved[0] = op->reserved[1] = 0;
+	op->complete = 0;
+	op->result = MICROSDEXP_ASYNC_OK;
 	d->async_pending = true;
 	ok = true;
 	UNLOCK(d);
@@ -2139,6 +2476,10 @@ bool microsdexp_begin_format(struct microsdexp_dev *d, uint8_t mode,
 {
 	LOCK(d);
 	bool ok = false;
+	if (!file_mode_allowed(d)) {
+		UNLOCK(d);
+		return false;
+	}
 	if (op == NULL || mode > 2 || d->async_pending) {
 		set_error(d, MICROSDEXP_INVALID);
 		UNLOCK(d);
@@ -2151,7 +2492,8 @@ bool microsdexp_begin_format(struct microsdexp_dev *d, uint8_t mode,
 	}
 	op->done_before = db;
 	op->kind = MICROSDEXP_OP_FORMAT;
-	op->reserved[0] = op->reserved[1] = 0;
+	op->complete = 0;
+	op->result = MICROSDEXP_ASYNC_OK;
 	d->async_pending = true;
 	ok = true;
 	UNLOCK(d);
@@ -2163,6 +2505,12 @@ bool microsdexp_begin_query(struct microsdexp_dev *d, uint8_t cmd, const char *p
 {
 	LOCK(d);
 	bool ok = false;
+	if ((cmd == CMD_FILE_SIZE || cmd == CMD_FILE_EXISTS ||
+	     cmd == CMD_IS_DIRECTORY || cmd == CMD_FILE_SIZE64) &&
+	    !file_mode_allowed(d)) {
+		UNLOCK(d);
+		return false;
+	}
 	if (op == NULL || d->async_pending) {
 		UNLOCK(d);
 		return false;
@@ -2182,24 +2530,32 @@ bool microsdexp_begin_query(struct microsdexp_dev *d, uint8_t cmd, const char *p
 	}
 	op->done_before = db;
 	op->kind = MICROSDEXP_OP_QUERY;
-	op->reserved[0] = op->reserved[1] = 0;
+	op->complete = 0;
+	op->result = MICROSDEXP_ASYNC_OK;
 	d->async_pending = true;
 	ok = true;
 	UNLOCK(d);
 	return ok;
 }
 
-int microsdexp_poll_op(struct microsdexp_dev *d, const struct microsdexp_op *op)
+int microsdexp_poll_op(struct microsdexp_dev *d, struct microsdexp_op *op)
 {
 	LOCK(d);
 	int result;
 	struct microsdexp_status st;
-	if (op == NULL || !m_status(d, &st)) {
+	if (op == NULL) {
+		result = MICROSDEXP_ASYNC_IOERR;
+	} else if (op->complete) {
+		result = op->result;
+	} else if (!m_status(d, &st)) {
 		result = MICROSDEXP_ASYNC_IOERR;
 	} else if (st.op_done == op->done_before) {
 		result = MICROSDEXP_ASYNC_BUSY;
 	} else if (!d->async_pending) {
-		result = (int)st.error;
+		/* No live operation of ours: release the token cleanly. */
+		op->complete = 1;
+		op->result = MICROSDEXP_ASYNC_OK;
+		result = MICROSDEXP_ASYNC_OK;
 	} else {
 		d->async_pending = false;
 		if (st.error != 0 &&
@@ -2207,33 +2563,22 @@ int microsdexp_poll_op(struct microsdexp_dev *d, const struct microsdexp_op *op)
 		     op->kind == MICROSDEXP_OP_OPEN_READ)) {
 			d->file_open = false;
 			d->read_started = false;
+			d->read_only = false;
 		} else {
 			switch (op->kind) {
-			case MICROSDEXP_OP_OPEN_READ: {
+			case MICROSDEXP_OP_OPEN_READ:
+				/* The stream primes on the first read/read_now. */
 				d->base_written = st.result;
-				uint8_t cmd = CMD_READ;
-				if (i2c_write_dt(&d->bus, &cmd, 1) != 0) {
-					/* A NACKed prime is not a primed stream: release the
-					 * module's one open file, drop the handle state and
-					 * report IoError instead of a successful open.
-					 */
-					uint8_t flush = CMD_CLOSE_FLUSH;
-					(void)i2c_write_dt(&d->bus, &flush, 1);
-					d->file_open = false;
-					d->read_started = false;
-					set_error(d, MICROSDEXP_NO_FILE);
-					UNLOCK(d);
-					return MICROSDEXP_ASYNC_IOERR;
-				}
-				d->read_started = true;
+				d->read_started = false;
 				break;
-			}
 			case MICROSDEXP_OP_OPEN_WRITE:
 				d->base_written = st.result;
 				break;
 			case MICROSDEXP_OP_CLOSE:
 				d->file_open = false;
 				d->read_started = false;
+				d->read_only = false;
+				d->read_write = false;
 				break;
 			default:
 				break;
@@ -2244,6 +2589,8 @@ int microsdexp_poll_op(struct microsdexp_dev *d, const struct microsdexp_op *op)
 						      ? MICROSDEXP_OPEN_FAIL
 						      : MICROSDEXP_CARD_ERR));
 		result = (int)st.error;
+		op->complete = 1;
+		op->result = (int8_t)result;
 	}
 	UNLOCK(d);
 	return result;
@@ -2258,7 +2605,7 @@ size_t microsdexp_write_now(struct microsdexp_dev *d, const uint8_t *buf, size_t
 		UNLOCK(d);
 		return 0;
 	}
-	if (d->read_started) {
+	if (d->read_only || d->read_started) {
 		set_error(d, MICROSDEXP_INVALID);
 		UNLOCK(d);
 		return 0;
@@ -2280,6 +2627,10 @@ size_t microsdexp_write_now(struct microsdexp_dev *d, const uint8_t *buf, size_t
 	if (st.state != MICROSDEXP_ST_ERROR && st.rx_free >= (uint16_t)len &&
 	    send_cmd(d, CMD_WRITE, buf, len) == 0) {
 		d->written += (uint32_t)len;
+		if (d->cursor_valid) {
+			d->cursor += len;
+			d->cursor_ms = k_uptime_get_32();
+		}
 		written = len;
 	}
 	UNLOCK(d);
@@ -2290,11 +2641,35 @@ size_t microsdexp_read_now(struct microsdexp_dev *d, uint8_t *buf, size_t len)
 {
 	LOCK(d);
 	size_t got = 0;
-	if (buf == NULL || len == 0 || !d->file_open || !d->read_started ||
-	    d->async_pending) {
+	if (buf == NULL || len == 0 || !d->file_open || d->async_pending) {
 		UNLOCK(d);
 		return 0;
 	}
+	if (d->append_mode || (!d->read_only && !d->read_write)) {
+		set_error(d, MICROSDEXP_INVALID);
+		UNLOCK(d);
+		return 0;
+	}
+	if (!d->read_started) {
+		/* Lazy prime on the first read_now(); the module stages data
+		 * asynchronously.
+		 */
+		uint8_t rcmd = CMD_READ;
+		d->last_active_ms = k_uptime_get_32();
+		if (i2c_write_dt(&d->bus, &rcmd, 1) != 0) {
+			uint8_t flush = CMD_CLOSE_FLUSH;
+			(void)i2c_write_dt(&d->bus, &flush, 1);
+			d->file_open = false;
+			d->read_started = false;
+			d->read_only = false;
+			d->read_write = false;
+			set_error(d, MICROSDEXP_NO_FILE);
+			UNLOCK(d);
+			return 0;
+		}
+		d->read_started = true;
+	}
+	d->cursor_valid = false;
 	struct microsdexp_status st;
 	if (!m_status(d, &st)) {
 		set_error(d, MICROSDEXP_NO_MODULE);

@@ -82,8 +82,18 @@ Status and discovery
    count; see ``wiki/Capability-Discovery.md``.
 
 ``microsdexp_supports(dev, feature_bit)``
-   Test a feature bit. Bitmap-B bits (``MICROSDEXP_CAPB_*``) are routed
-   correctly.
+   Legacy mask helper: below ``1 << 16`` it tests bitmap A at those bit
+   numbers, at or above ``1 << 16`` it tests bitmap B at bit
+   ``feature_bit >> 16``. The ``MICROSDEXP_CAPB_*`` macros carry that
+   ``1 << (16 + N)`` shift and are valid here only. It cannot address bitmap
+   A bits 16..31.
+
+``microsdexp_supports_a(dev, a_bit)`` / ``microsdexp_supports_b(dev, b_bit)``
+   Test one bitmap bit by its wire bit number. Bitmap A bits 16..31 are named
+   by ``MICROSDEXP_CAPA_*``; bitmap B bits use their wire masks
+   (``microsdexp_supports_b(&sd, 1UL << 8)`` tests exFAT and ``1UL << 10``
+   tests NEO_LOOP). Bitmap B masks at or above ``1 << 16`` return ``false``,
+   so a shifted ``MICROSDEXP_CAPB_*`` value cannot silently test another bit.
 
 ``microsdexp_card_present(dev)``
    True while a card is inserted. On modules without a hardware detect pin the
@@ -127,8 +137,12 @@ Status and discovery
 Files
 -----
 
-``microsdexp_open_write(dev, path)`` / ``microsdexp_open_read(dev, path)`` / ``microsdexp_open_append(dev, path)``
+``microsdexp_open_write(dev, path)`` / ``microsdexp_open_read(dev, path)`` / ``microsdexp_open_read_write(dev, path)`` / ``microsdexp_open_append(dev, path)``
    Open the single active file. Append mode commits each chunk as it arrives.
+   ``open_read_write()`` opens read/write without truncating (creating a
+   missing file) and resumes the saved cursor when it reopens the same path.
+   Read handles do not send ``READ`` until the first read call, so
+   ``microsdexp_seek()`` can be called between open and read.
 
 ``microsdexp_write(dev, buf, len)`` / ``microsdexp_read(dev, buf, len)``
    Stream bytes. ``write()`` returns the bytes accepted and flow-paces
@@ -140,6 +154,32 @@ Files
 
 ``microsdexp_close(dev)``
    Sync, then close the file.
+
+Positioning and 64-bit size (firmware v19.12+)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``microsdexp_seek(dev, offset, origin)``
+   Move the cursor to ``offset`` from the start of the active file. Only
+   origin ``MICROSDEXP_SEEK_ORIGIN_START`` (0) is defined; other values fail
+   locally with ``MICROSDEXP_INVALID``. A closed handle fails locally with
+   ``MICROSDEXP_NO_FILE`` and an append handle with ``MICROSDEXP_INVALID``.
+   The module refuses a seek while a read stream is active and a seek past EOF
+   on a write or read/write handle; a read handle may seek past EOF and the
+   next read then returns 0 bytes.
+
+``microsdexp_tell(dev, cursor)``
+   Read the module's 8-byte little-endian cursor into ``cursor``. Always
+   queries the bus; valid with no file open (returns the last cursor).
+
+``microsdexp_position(dev)``
+   Cached cursor. Returns it without bus traffic while the cache is fresh (at
+   most 5 s old); otherwise refreshes with ``microsdexp_tell()``. Returns 0 if
+   the cursor is unknown.
+
+``microsdexp_file_size64(dev, path, out)``
+   64-bit size query (``FILE_SIZE64``, 0x3F); 0 for a missing file. Returns
+   ``true`` only when the query completed. ``microsdexp_file_size()`` (0x05)
+   remains as a deprecated 32-bit query.
 
 ``microsdexp_write_text(dev, path, text)`` / ``microsdexp_write_file(dev, path, data, len)``
    Create or truncate, write, commit and close in one call.
@@ -162,7 +202,7 @@ Directory and queries
 ``microsdexp_mkdir(dev, path)`` / ``microsdexp_rmdir(dev, path)`` / ``microsdexp_remove(dev, path)``
    Create, remove an empty directory, or delete a file.
 
-``microsdexp_exists(dev, path, out)`` / ``microsdexp_is_directory(dev, path, out)`` / ``microsdexp_file_size(dev, path, out)``
+``microsdexp_exists(dev, path, out)`` / ``microsdexp_is_directory(dev, path, out)`` / ``microsdexp_file_size(dev, path, out)`` / ``microsdexp_file_size64(dev, path, out)``
    Checked queries. They return ``true`` only when the command succeeded and
    write the answer through ``out``, so "not found" is distinct from a bus or
    card error.
@@ -261,11 +301,13 @@ Available with ``CONFIG_MICROSDEXP_ASYNC=y``:
 ``microsdexp_begin_query()`` submit one command and return an opaque
 ``struct microsdexp_op`` token.
 
-``microsdexp_poll_op(dev, op)`` makes one STATUS read and returns
+``microsdexp_poll_op(dev, op)`` reads STATUS while the operation runs and returns
 ``MICROSDEXP_ASYNC_BUSY``, ``MICROSDEXP_ASYNC_OK``, ``MICROSDEXP_ASYNC_IOERR``
-or a module error code. A finished read open answers ``MICROSDEXP_ASYNC_IOERR``
-when its first ``READ`` prime is NACKed: the file is closed and the error stays
-``MICROSDEXP_NO_FILE``.
+or a module error code. A failed STATUS read leaves the operation pending. A
+finished token is latched: later polls return the same result without another
+STATUS read, so a later operation's frame cannot answer an earlier token. A
+finished read open answers ``MICROSDEXP_ASYNC_IOERR`` when its first ``READ``
+prime is NACKed: the file is closed and the error stays ``MICROSDEXP_NO_FILE``.
 
 ``microsdexp_write_now(dev, buf, len)`` and ``microsdexp_read_now(dev, buf, len)``
 move only what fits right now. Zero means "try again later", not failure.
@@ -320,7 +362,9 @@ rather than assuming a fixed pin table.
    ``is_dir``, ``size`` and a 64-byte ``name``.
 
 ``struct microsdexp_op``
-   ``done_before``, ``kind`` and reserved bytes; treat it as opaque.
+   ``done_before``, ``kind``, ``complete`` and ``result``; treat it as opaque.
+   A finished token latches ``result`` and returns it without another STATUS
+   read.
 
 Error codes
 -----------
