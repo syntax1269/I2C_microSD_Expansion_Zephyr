@@ -20,6 +20,8 @@ The same command protocol is used by the
 [MicroPython](https://github.com/syntax1269/I2C_microSD_Expansion_MicroPython) and
 [ESP-IDF](https://github.com/syntax1269/I2C_microSD_Expansion_ESP-IDF) ports, so
 behaviour and examples carry across.
+Source and issue tracker: [I2C_microSD_Expansion_Zephyr](https://github.com/syntax1269/I2C_microSD_Expansion_Zephyr).
+
 
 **Where to buy:** the assembled [I²C microSD Expansion Module](https://www.tindie.com/products/uniquediscoveries/i2c-microsd-expansion-module/) is available from Unique Discoveries on Tindie.
 
@@ -42,14 +44,15 @@ One file is open per module at a time, by design. `microsdexp_close()` and
 reports the bytes written to the card, so a clean restart sees them. They are
 **not** a power-failure transaction guarantee — the card may still be finishing
 internal flash work, and a cut during a directory or FAT metadata update can
-damage the filesystem. Stage and checksum settings that must survive an unclean
-cut.
+damage the filesystem and may require filesystem repair or a reformat. Stage
+and checksum settings that must survive an unclean cut.
 
 ---
 
 ## Requirements
 
-- **Zephyr 3.7 LTS or newer**, with the matching Zephyr SDK.
+- **Zephyr 3.7 LTS or newer**, with the matching Zephyr SDK. `samples/quickstart`
+  is build-checked for `nucleo_f103rb` and `esp32s3_devkitc/esp32s3/procpu`.
 - A board with an I²C controller (`CONFIG_I2C=y`).
 - An I²C microSD Expansion module with a microSD card. FAT16, FAT32 and exFAT
   are supported, and an unformatted or unknown card can be formatted in place
@@ -67,13 +70,16 @@ Four wires connect the board to the module:
 | GND | GND |
 | 3.3 V **or** 5 V | Power (one only, never both) |
 
-- The module accepts 3.3 V or 5 V bus logic, so **no external level shifter is
-  needed** on the I²C lines.
+- SDA/SCL pass through an on-module level translator: the external side is
+  referenced to VIN (3.3 V or 5 V) and the MCU side is 3.3 V, so 3.3 V and 5 V
+  host logic is accepted; **no external level shifter is needed** on the I²C
+  lines.
 - 3.3 kΩ pull-ups are fitted on the module. If your board already provides
   pull-ups, remove the module's via the underside trace cut.
 - Power the module from **one** supply only — never tie 3.3 V and 5 V together.
-- The expansion pins are 3.3 V logic. A 5 V WS2812B strip needs a level shifter
-  on its data input.
+- Expansion pins are direct 3.3 V MCU pins and are **not 5 V tolerant**; the
+  absolute maximum is VDD + 0.3 V (3.6 V at VDD = 3.3 V). A 5 V WS2812B strip
+  needs a level shifter on its data input.
 
 The module answers at address `0x6E` by default.
 
@@ -208,7 +214,7 @@ chunk, not per call: each chunk is committed as it arrives, so an append
 handle needs no `close()`. A call that spans several chunks is **not
 transactional** — if the bus, card or power fails part-way,
 `microsdexp_append_file()` returns `false` and the earlier chunks stay in the
-file. Treat the result as a valid prefix, not an all-or-nothing write. Keep one
+file. Treat the result as a committed prefix, not an all-or-nothing write. Keep one
 record within one chunk, or add a length/checksum and validate on read.
 
 A `struct microsdexp_file *` handle is also available from
@@ -294,8 +300,13 @@ if (microsdexp_supports_b(&sd, 1UL << 8)) {
 
 Older modules may not implement the capability frame; the query then reports
 `MICROSDEXP_UNSUPPORTED` and the rest of the API keeps working. Bytes 23–29 of
-the frame report `pin_name_scheme` and one valid-mode mask per pin. Frames that
-leave those bytes zero (pre-extension firmware) fall back by pin count.
+the frame report `pin_name_scheme` (always 1, any other value normalized to 1)
+and one valid-mode mask per pin in wire order PA5, PA6, PA7, PA0, PA1, PA4.
+Any non-zero mask block is authoritative. Frames that leave those six bytes
+zero (pre-extension firmware) fall back for six pins to `1F 1D 1D 0D 0F 1F`;
+any other count reports scheme 1 with all masks `0x00`. Without a valid
+capability frame, scheme 1 and mask `1F` for every slot allow modes 0..4
+locally, and the module remains the authority.
 
 ### Expansion pins and PWM
 
@@ -313,7 +324,7 @@ microsdexp_pwm_write(&sd, MICROSDEXP_PIN_PA1, 128);   /* ~50 % */
 uint16_t adc = microsdexp_adc_pin(&sd, MICROSDEXP_PIN_PA4); /* 0xFFFF on error */
 
 /* Board names and valid modes come from the capability frame. */
-const char *name = microsdexp_pin_name(&sd, MICROSDEXP_PIN_PB2); /* PB2 or PA6 */
+const char *name = microsdexp_pin_name(&sd, MICROSDEXP_PIN_PA6); /* PA6 or PA6 */
 uint8_t mask = microsdexp_pin_valid_modes(&sd, MICROSDEXP_PIN_PA1);
 ```
 
@@ -321,11 +332,10 @@ The board has one of two expansion-pin layouts:
 
 | Layout | Pins (wire slots 0..5) | Valid modes |
 |---|---|---|
-| Three-pin | PA5, PB2, PB3 | PA5: all five modes and ADC read; PB2: digital + PWM; PB3: digital + PWM (threshold-only). PA0/PA1/PA4 absent. |
 | Six-pin | PA5, PA6, PA7, PA0, PA1, PA4 | PA5: all five modes and ADC read; PA6/PA7: digital + analog input, no PWM and no ADC read command; PA0: digital only; PA1: digital + PWM; PA4: all five modes and ADC read. |
 
-Pin IDs are `MICROSDEXP_PIN_PA5`, `_PB2`, `_PB3`, `_PA0`, `_PA1` and `_PA4`.
-The constants for IDs 2 and 3 are named `PB2` and `PB3`; on the six-pin layout
+Pin IDs are `MICROSDEXP_PIN_PA5`, `_PA6`, `_PA7`, `_PA0`, `_PA1` and `_PA4`.
+The constants for IDs 2 and 3 are named `PA6` and `PA7`; on the six-pin layout
 those IDs are PA6 and PA7. `microsdexp_pin_name()` resolves the board name,
 `microsdexp_pin_valid_modes()` returns the pin's mask, and
 `microsdexp_pin_mode_supported()` validates a mode before any bus traffic.
@@ -425,7 +435,9 @@ STATUS read, so a later operation's frame cannot answer an earlier token. A
 failed STATUS read returns `MICROSDEXP_ASYNC_IOERR` and leaves the operation
 pending. `microsdexp_write_now()` and `microsdexp_read_now()` move only the
 bytes that fit right now — zero means "try again later", not failure. Only one
-async operation may be pending at a time.
+async operation may be pending at a time. While an async operation is pending,
+synchronous queries and `microsdexp_list_dir()` are refused locally with
+`MICROSDEXP_INVALID` and send no bus traffic.
 
 ---
 
@@ -491,9 +503,11 @@ exception: it uses its own long, unscaled budget.
 | `bitbang` | Workspace frame plus a timed script profile |
 | `throughput` | Transfer-rate measurement with a byte-identical check |
 
-Each sample ships overlays for `nucleo_f103rb` and `esp32_devkitc_wroom`; copy
-one to `boards/<your-board>.overlay` and adapt the bus label. `quickstart` also
-ships `esp32s3_devkitc_procpu` (SDA=IO2, SCL=IO1, console on the S3's
+`samples/quickstart` is build-checked for `nucleo_f103rb` and
+`esp32s3_devkitc/esp32s3/procpu`; the other sample overlays are adaptation
+examples. Samples ship overlays for `nucleo_f103rb` and `esp32_devkitc_wroom`;
+copy one to `boards/<your-board>.overlay` and adapt the bus label. `quickstart`
+also ships `esp32s3_devkitc_procpu` (SDA=IO2, SCL=IO1, console on the S3's
 USB-Serial-JTAG), which is the reference for moving I2C0 pins with `pinctrl-0`
 and for boards whose UART is not wired.
 
@@ -528,9 +542,27 @@ PWM and bit-bang support are compiled in unconditionally.
 | Strip stays dark | Wrong data pin or pin mode | Use PA5 after `microsdexp_set_pin_mode(PA5, DIGITAL_OUTPUT)`; check the strip's DIN |
 | Last pixels show an old colour | I²C traffic during a frame | Wait a frame time after `microsdexp_show_neopixels()` |
 
+## Raw block mode
+
+This port has no raw-sector API. When the cached capability frame reports raw block mode (`storage_mode == 1`), file, directory, query, format and positioning calls are refused locally with `ERR_WRONG_MODE` (`11`) before bus traffic. See the [raw block mode guide](https://github.com/syntax1269/I2C-microSD-Expansion/blob/main/docs/raw-block-mode.md) for the mode contract and warnings.
+
+## Version and verification
+
+`ports.json` at the repository root is the authoritative release version for
+this port. `zephyr/module.yml` identifies the module but has no version field;
+`docs/conf.py` and `CHANGELOG.md` mirror the `ports.json` number.
+
+The driver is C11 standard plain C with no C++ dependency and no writable global state:
+all state lives in the caller-owned `struct microsdexp_dev`. Host-side error
+tests (`tests/host/test_microsdexp_errors.c`, 8 tests) compile the real driver
+as C against stub Zephyr headers; see [tests/host/README.md](tests/host/README.md)
+for the command and what they prove. They do not replace a `west build` or a
+bench run with a module.
+
 ## Documentation
 
 - API reference and guides: [`docs/`](docs/index.rst), built with Sphinx.
+- Host tests: [tests/host/README.md](tests/host/README.md)
 - Deeper notes: [`wiki/Home.md`](wiki/Home.md) — getting started, devicetree,
   file operations, pins, bit-bang, capability discovery, status, errors and
   performance.

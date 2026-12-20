@@ -186,7 +186,7 @@ Positioning and 64-bit size (firmware v19.12+)
 
 ``microsdexp_append_text(dev, path, text)`` / ``microsdexp_append_file(dev, path, data, len)``
    Append in committed chunks; no manual close needed. Whole-call atomicity is
-   not guaranteed: a payload larger than one chunk can be left partially
+   not defined: a payload larger than one chunk can be left partially
    appended when the call fails.
 
 ``microsdexp_open_file(dev, path, mode)``
@@ -217,7 +217,10 @@ Expansion pins, PWM and bit-bang
 ``microsdexp_set_pin_mode(dev, pin, mode)``
    Apply a mode in RAM immediately: digital output, PWM output, digital input,
    input with pull-up, or analog input. The pin and mode must be advertised by
-   the capability frame (or its fallback table); otherwise the call fails with
+   the capability frame (or its fallback table; 6 pins use the six-pin layout,
+   any other count is absent, and a missing or invalid frame allows 0..4 on
+   every slot with scheme 1);
+   otherwise the call fails with
    ``MICROSDEXP_INVALID`` and sends no frame. Redundant applies are local
    no-ops, so they cost no bus transaction.
 
@@ -230,14 +233,16 @@ Expansion pins, PWM and bit-bang
    The capability mask rejects PA0 and the six-pin PA6/PA7 before bus traffic.
 
 ``microsdexp_pin_name(dev, pin)``
-   Resolve a logical pin ID to its board name from ``pin_name_scheme``:
-   ``PA6``/``PA7`` for scheme ``1`` or ``PB2``/``PB3`` for scheme ``0``. Returns
-   a static string, or ``""`` for an unknown pin ID.
+   Resolve a logical pin ID to its board name: 0=PA0, 1=PA1, 2=PA6, 3=PA7,
+   4=PA4, 5=PA5. ``pin_name_scheme`` is always 1; any other value is
+   normalized to 1. Returns a static string, or ``""`` for an unknown pin ID.
 
 ``microsdexp_pin_valid_modes(dev, pin)``
    Return the pin's valid-mode bitmask from ``pin_valid_modes[]`` (bits 0..4
-   map to modes 0..4). Returns ``0`` for an unknown pin. Without a capability
-   frame, a known ID returns the legacy baseline mask.
+   map to modes 0..4, in wire order PA5, PA6, PA7, PA0, PA1, PA4). Returns
+   ``0`` for an unknown pin. A non-zero mask block is authoritative; without a
+   valid capability frame, scheme 1 and mask ``1F`` on every slot allow modes
+   0..4 locally.
 
 ``microsdexp_pin_mode_supported(dev, pin, mode)``
    True when the pin advertises the mode and the mode is in range 0..4.
@@ -312,7 +317,9 @@ prime is NACKed: the file is closed and the error stays ``MICROSDEXP_NO_FILE``.
 ``microsdexp_write_now(dev, buf, len)`` and ``microsdexp_read_now(dev, buf, len)``
 move only what fits right now. Zero means "try again later", not failure.
 
-Only one async operation may be pending at a time.
+Only one async operation may be pending at a time. While an async operation is
+pending, synchronous queries and ``microsdexp_list_dir()`` are refused locally
+with ``MICROSDEXP_INVALID`` and send no bus traffic.
 
 Structures
 ----------
@@ -339,13 +346,6 @@ Structures
 
 Pin layouts
 -----------
-
-**Three-pin layout (PA5, PB2, PB3):**
-
-- PA5: all five modes and ADC read.
-- PB2: digital + PWM; no ADC read.
-- PB3: digital + PWM (threshold-only); no ADC read.
-- PA0, PA1 and PA4: absent.
 
 **Six-pin layout (PA5, PA6, PA7, PA0, PA1, PA4):**
 

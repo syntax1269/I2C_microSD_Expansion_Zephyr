@@ -45,7 +45,9 @@ allocation, no global state and no C++ requirement.
 Requirements
 ------------
 
-* Zephyr 3.7 LTS or newer, with the matching Zephyr SDK.
+* Zephyr 3.7 LTS or newer, with the matching Zephyr SDK. ``samples/quickstart``
+  is build-checked for ``nucleo_f103rb`` and
+  ``esp32s3_devkitc/esp32s3/procpu``.
 * A board with an I²C controller (``CONFIG_I2C=y``).
 * An I²C microSD Expansion module with a microSD card. FAT16, FAT32 and exFAT
   are supported, and an unformatted or unknown card can be formatted in place.
@@ -69,11 +71,28 @@ library target:
    target_include_directories(app PRIVATE ${MICROSDEXP_INCLUDE_DIR})
    target_link_libraries(app PRIVATE microsdexp)
 
+Version and verification
+------------------------
+
+``ports.json`` at the repository root is the authoritative release version for
+this port. ``zephyr/module.yml`` identifies the module but has no version
+field; ``docs/conf.py`` and ``CHANGELOG.md`` mirror the ``ports.json`` number.
+
+The driver is C11 standard plain C with no C++ dependency and no writable global state:
+all state lives in the caller-owned ``struct microsdexp_dev``. Host-side error
+tests (``tests/host/test_microsdexp_errors.c``, 8 tests) compile the real
+driver as C against stub Zephyr headers; see ``tests/host/README.md`` for the
+command and what they prove. They do not replace a ``west build`` or a bench
+run with a module.
+
 Design notes
 ------------
 
 * One file is open at a time by design. ``microsdexp_close()`` and
   ``microsdexp_sync()`` return only after the bytes are committed to the card.
+  This is not a power-failure transaction guarantee: a power cut during card
+  flash work or a FAT metadata update can damage the filesystem and may require
+  filesystem repair or a reformat.
 * Every function takes a caller-owned ``struct microsdexp_dev``: no heap, no
   global state, and several modules can be driven independently.
 * An I²C ACK is not a commit. Durability comes from the module's committed-byte
@@ -104,6 +123,15 @@ Design notes
    Source repository <https://github.com/syntax1269/I2C_microSD_Expansion_Zephyr>
    Zephyr documentation <https://docs.zephyrproject.org/>
    Arduino port <https://i2c-microsd-expansion-arduino.readthedocs.io/>
+
+Power and voltage limits
+------------------------
+
+VIN accepts 3.3 V or 5 V (one supply only, never both). SDA/SCL pass through an
+on-module level translator: the external side is referenced to VIN and the MCU
+side is 3.3 V, so 3.3 V and 5 V host logic is accepted. Expansion pins PA5,
+PA6, PA7, PA0, PA1 and PA4 are direct 3.3 V MCU pins and are **not 5 V
+tolerant**; the absolute maximum is VDD + 0.3 V (3.6 V at VDD = 3.3 V).
 
 Indices and tables
 ------------------
