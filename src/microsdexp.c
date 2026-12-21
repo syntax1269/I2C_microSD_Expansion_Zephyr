@@ -275,12 +275,6 @@ static void resolve_pin_metadata(const struct microsdexp_dev *d, uint8_t *scheme
 				masks[i] = 0;
 			}
 		}
-	} else {
-		for (size_t i = 0; i < 6; i++) {
-			if (i >= d->caps.expansion_pin_count) {
-				masks[i] = 0;
-			}
-		}
 	}
 }
 
@@ -951,6 +945,10 @@ static bool open_with_cmd(struct microsdexp_dev *d, uint8_t cmd, const char *pat
 			  bool read_only)
 {
 	if (!file_mode_allowed(d)) {
+		return false;
+	}
+	if (d->async_pending) {
+		set_error(d, MICROSDEXP_INVALID);
 		return false;
 	}
 	if (!valid_path(d, path)) {
