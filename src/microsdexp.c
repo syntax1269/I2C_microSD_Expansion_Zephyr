@@ -504,6 +504,12 @@ static bool file_mode_allowed(struct microsdexp_dev *d)
 	return true;
 }
 
+static bool metadata_query_blocked(const struct microsdexp_dev *d)
+{
+	return d->file_open && !d->append_mode && !d->read_only &&
+	       !(d->read_started && d->written == 0);
+}
+
 static bool housekeeping_allowed(struct microsdexp_dev *d)
 {
 	if (!file_mode_allowed(d)) {
@@ -690,6 +696,7 @@ bool microsdexp_capabilities(struct microsdexp_dev *dev, struct microsdexp_caps 
 	if (!dev->caps_ok && !read_caps_raw(dev, &dev->caps)) {
 		ok = false;
 	} else {
+		dev->caps_ok = true;
 		if (out != NULL) {
 			*out = dev->caps;
 		}
@@ -1045,7 +1052,11 @@ static bool m_open_append(struct microsdexp_dev *d, const char *path)
 	if (!file_mode_allowed(d)) {
 		return false;
 	}
-	if (d->async_pending || !valid_path(d, path)) {
+	if (d->async_pending) {
+		set_error(d, MICROSDEXP_INVALID);
+		return false;
+	}
+	if (!valid_path(d, path)) {
 		return false;
 	}
 	size_t i = 0;
@@ -1116,7 +1127,11 @@ static size_t m_write(struct microsdexp_dev *d, const uint8_t *buf, size_t len)
 		set_error(d, MICROSDEXP_OK);
 		return 0;
 	}
-	if (d->async_pending || buf == NULL || !d->file_open) {
+	if (d->async_pending) {
+		set_error(d, MICROSDEXP_INVALID);
+		return 0;
+	}
+	if (buf == NULL || !d->file_open) {
 		set_error(d, MICROSDEXP_NO_FILE);
 		return 0;
 	}
@@ -1155,7 +1170,11 @@ static size_t m_read(struct microsdexp_dev *d, uint8_t *buf, size_t len)
 		set_error(d, MICROSDEXP_OK);
 		return 0;
 	}
-	if (d->async_pending || !d->file_open) {
+	if (d->async_pending) {
+		set_error(d, MICROSDEXP_INVALID);
+		return 0;
+	}
+	if (!d->file_open) {
 		set_error(d, MICROSDEXP_NO_FILE);
 		return 0;
 	}
@@ -1240,6 +1259,9 @@ static bool m_sync(struct microsdexp_dev *d)
 		return true;
 	}
 	if (d->read_started && d->written == 0) {
+		return true;
+	}
+	if (d->written == 0 && d->last_error != MICROSDEXP_OK) {
 		return true;
 	}
 	uint32_t target = d->base_written + d->written;
@@ -1672,6 +1694,11 @@ bool microsdexp_exists(struct microsdexp_dev *d, const char *path, bool *out)
 	if (out != NULL) {
 		*out = false;
 	}
+	if (metadata_query_blocked(d)) {
+		set_error(d, MICROSDEXP_INVALID);
+		UNLOCK(d);
+		return false;
+	}
 	if (!file_mode_allowed(d)) {
 		UNLOCK(d);
 		return false;
@@ -1690,6 +1717,11 @@ bool microsdexp_is_directory(struct microsdexp_dev *d, const char *path, bool *o
 	LOCK(d);
 	if (out != NULL) {
 		*out = false;
+	}
+	if (metadata_query_blocked(d)) {
+		set_error(d, MICROSDEXP_INVALID);
+		UNLOCK(d);
+		return false;
 	}
 	if (!file_mode_allowed(d)) {
 		UNLOCK(d);
@@ -1710,6 +1742,11 @@ bool microsdexp_file_size(struct microsdexp_dev *d, const char *path, uint32_t *
 	if (out != NULL) {
 		*out = 0;
 	}
+	if (metadata_query_blocked(d)) {
+		set_error(d, MICROSDEXP_INVALID);
+		UNLOCK(d);
+		return false;
+	}
 	if (!file_mode_allowed(d)) {
 		UNLOCK(d);
 		return false;
@@ -1728,6 +1765,11 @@ bool microsdexp_file_size64(struct microsdexp_dev *d, const char *path, uint64_t
 	LOCK(d);
 	if (out != NULL) {
 		*out = 0;
+	}
+	if (metadata_query_blocked(d)) {
+		set_error(d, MICROSDEXP_INVALID);
+		UNLOCK(d);
+		return false;
 	}
 	if (!file_mode_allowed(d)) {
 		UNLOCK(d);
@@ -2378,7 +2420,11 @@ static bool submit_open_cmd(struct microsdexp_dev *d, uint8_t cmd, const char *p
 	if (!file_mode_allowed(d)) {
 		return false;
 	}
-	if (op == NULL || !valid_path(d, path) || d->async_pending) {
+	if (d->async_pending) {
+		set_error(d, MICROSDEXP_INVALID);
+		return false;
+	}
+	if (op == NULL || !valid_path(d, path)) {
 		return false;
 	}
 	uint8_t db = 0;
@@ -2439,6 +2485,7 @@ bool microsdexp_begin_close(struct microsdexp_dev *d, struct microsdexp_op *op)
 	LOCK(d);
 	bool ok = false;
 	if (op == NULL || d->async_pending) {
+		set_error(d, MICROSDEXP_INVALID);
 		UNLOCK(d);
 		return false;
 	}
@@ -2512,6 +2559,7 @@ bool microsdexp_begin_query(struct microsdexp_dev *d, uint8_t cmd, const char *p
 		return false;
 	}
 	if (op == NULL || d->async_pending) {
+		set_error(d, MICROSDEXP_INVALID);
 		UNLOCK(d);
 		return false;
 	}

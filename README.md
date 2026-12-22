@@ -18,7 +18,8 @@ The same command protocol is used by the
 [CircuitPython](https://github.com/syntax1269/I2C_microSD_Expansion_CircuitPython),
 [Qwiic Python](https://github.com/syntax1269/I2C_microSD_Expansion_Qwiic_Py),
 [MicroPython](https://github.com/syntax1269/I2C_microSD_Expansion_MicroPython) and
-[ESP-IDF](https://github.com/syntax1269/I2C_microSD_Expansion_ESP-IDF) ports, so
+[ESP-IDF](https://github.com/syntax1269/I2C_microSD_Expansion_ESP-IDF) and
+[ESPHome](https://github.com/syntax1269/I2C-microSD-Expansion_ESPHome) ports, so
 behaviour and examples carry across.
 Source and issue tracker: [I2C_microSD_Expansion_Zephyr](https://github.com/syntax1269/I2C_microSD_Expansion_Zephyr).
 
@@ -41,11 +42,20 @@ Source and issue tracker: [I2C_microSD_Expansion_Zephyr](https://github.com/synt
 
 One file is open per module at a time, by design. `microsdexp_close()` and
 `microsdexp_sync()` are a committed-data barrier: they return after the module
-reports the bytes written to the card, so a clean restart sees them. They are
-**not** a power-failure transaction guarantee — the card may still be finishing
-internal flash work, and a cut during a directory or FAT metadata update can
-damage the filesystem and may require filesystem repair or a reformat. Stage
-and checksum settings that must survive an unclean cut.
+reports the bytes written to the card, so a clean restart sees them.
+`microsdexp_sync()` waits without closing; with a writable streaming handle and
+zero bytes written in the session it returns `true` without polling and keeps a
+latched error, and while an async operation is pending it refuses locally with
+`MICROSDEXP_INVALID`. In revision 2, `microsdexp_exists()`,
+`microsdexp_is_directory()`, `microsdexp_file_size()` and
+`microsdexp_file_size64()` refuse locally with `MICROSDEXP_INVALID` and no bus
+traffic while a writable streaming handle is open so they cannot replace the
+commit counter in `STATUS.result`; read-only and append handles may query, and
+queries leave the cursor and read stream intact. They are **not** a
+power-failure transaction guarantee — the card may still be finishing internal
+flash work, and a cut during a directory or FAT metadata update can damage the
+filesystem and may require filesystem repair or a reformat. Stage and checksum
+settings that must survive an unclean cut.
 
 ---
 
@@ -554,7 +564,8 @@ this port. `zephyr/module.yml` identifies the module but has no version field;
 
 The driver is C11 standard plain C with no C++ dependency and no writable global state:
 all state lives in the caller-owned `struct microsdexp_dev`. Host-side error
-tests (`tests/host/test_microsdexp_errors.c`, 12 tests) compile the real driver
+tests (`tests/host/test_microsdexp_errors.c`, 38 tests, including all 22 shared
+conformance scenarios) compile the real driver
 as C against stub Zephyr headers; see [tests/host/README.md](tests/host/README.md)
 for the command and what they prove. They do not replace a `west build` or a
 bench run with a module.
@@ -582,3 +593,8 @@ This port is owned and maintained solely by [syntax1269](https://github.com/synt
 ## License
 
 MIT — see [LICENSE](LICENSE). Not affiliated with the SD Association.
+
+
+## Ownership and concurrency
+
+Multiple modules at different addresses on one bus are supported with separate `struct microsdexp_dev` instances. One active host controller owns each module/address; one active file session and one async operation are allowed per module. `CONFIG_MICROSDEXP_THREAD_SAFE=y` (default) locks each public call per instance for the whole call, costs one `k_mutex` per instance, and is not an ISR lock; it does not lock another instance's bus transactions. `=n` removes the mutex for single-threaded use. Serialize shared-bus access across instances, never call from an ISR, and do not make concurrent calls on the same instance. See the [central contract](https://github.com/syntax1269/I2C-microSD-Expansion/blob/main/docs/concurrency-and-ownership.md) for the per-port matrix.
